@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { addProfileBadge, BadgePosition, BadgeUserArgs, ProfileBadge, removeProfileBadge } from "@api/Badges";
+import { ProfileBadge } from "@api/Badges";
 import { definePluginSettings } from "@api/Settings";
 import { Switch } from "@components/Switch";
 import definePlugin, { OptionType } from "@utils/types";
+import { waitFor } from "@webpack";
 import { UserStore } from "@webpack/common";
 
 const icon = (hash: string) => `https://cdn.discordapp.com/badge-icons/${hash}.png`;
@@ -70,13 +71,10 @@ const settings = definePluginSettings({
         description: "Who gets the badges: user IDs separated by commas. Leave empty for only yourself.",
         default: "",
     },
-    position: {
-        type: OptionType.SELECT,
-        description: "Where to put the badges",
-        options: [
-            { label: "Before real badges", value: BadgePosition.START, default: true },
-            { label: "After real badges", value: BadgePosition.END },
-        ],
+    hideReal: {
+        type: OptionType.BOOLEAN,
+        description: "Hide your real (vanilla) Discord badges",
+        default: false,
     },
     picker: {
         type: OptionType.COMPONENT,
@@ -109,7 +107,72 @@ const settings = definePluginSettings({
         default: "",
         multiline: true,
     },
+    order: {
+        type: OptionType.STRING,
+        description: "Badge order (managed by the order list)",
+        default: "[]",
+        hidden: true,
+    },
+    orderList: {
+        type: OptionType.COMPONENT,
+        component: () => <OrderList />,
+    },
 });
+
+const REAL_TOKEN = "real";
+
+function ArrowButton({ label, disabled, onClick }: { label: string; disabled: boolean; onClick(): void; }) {
+    return (
+        <button
+            disabled={disabled}
+            onClick={onClick}
+            style={{
+                width: 28, height: 28, borderRadius: 6, border: "1px solid var(--background-modifier-accent)",
+                background: "var(--background-secondary)", color: "var(--text-normal)",
+                cursor: disabled ? "default" : "pointer", opacity: disabled ? 0.35 : 1,
+            }}
+        >{label}</button>
+    );
+}
+
+function OrderList() {
+    // Subscribe to everything that changes which badges are active.
+    settings.use();
+    const items = orderedTokens();
+    const labels = Object.fromEntries(collectBadges().map(t => [t.token, t.badge]));
+
+    const move = (i: number, d: number) => {
+        const next = [...items];
+        [next[i], next[i + d]] = [next[i + d], next[i]];
+        settings.store.order = JSON.stringify(next);
+    };
+
+    return (
+        <div>
+            <div style={heading}>Badge order</div>
+            <div style={{ color: "var(--text-muted)", fontSize: 13, marginBottom: 8 }}>
+                Top of the list shows first on your profile.
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {items.map((tok, i) => {
+                    const b = labels[tok];
+                    const isReal = tok === REAL_TOKEN;
+                    return (
+                        <div key={tok} style={{ ...rowStyle(false), cursor: "default", opacity: isReal && settings.store.hideReal ? 0.45 : 1 }}>
+                            <span style={{ color: "var(--text-muted)", width: 20 }}>{i + 1}</span>
+                            {b?.iconSrc ? <img src={b.iconSrc} style={iconStyle} /> : <div style={{ ...iconStyle, display: "grid", placeItems: "center" }}>★</div>}
+                            <span style={{ flex: 1 }}>
+                                {isReal ? `Your real Discord badges${settings.store.hideReal ? " (hidden)" : ""}` : b?.description}
+                            </span>
+                            <ArrowButton label="↑" disabled={i === 0} onClick={() => move(i, -1)} />
+                            <ArrowButton label="↓" disabled={i === items.length - 1} onClick={() => move(i, 1)} />
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+}
 
 const rowStyle = (active: boolean): React.CSSProperties => ({
     display: "flex", alignItems: "center", gap: 10, padding: "6px 10px", borderRadius: 8, cursor: "pointer",
@@ -194,7 +257,7 @@ function targetIds(): string[] {
 }
 
 const make = (iconSrc: string, description: string, link?: string): ProfileBadge => ({
-    id: `custom-badge-${description}`,
+    id: `custom-badge-${iconSrc}`,
     description,
     iconSrc,
     link,
@@ -209,31 +272,46 @@ function parseCustom(raw: string): ProfileBadge[] {
     });
 }
 
-function collectBadges(): ProfileBadge[] {
+type Tagged = { token: string; badge: ProfileBadge; };
+
+/** Every fake badge that's switched on, tagged with a stable token used for ordering. */
+function collectBadges(): Tagged[] {
     const s = settings.store as Record<string, any>;
-    const out: ProfileBadge[] = [];
+    const out: Tagged[] = [];
     const addAll = (defs: Record<string, BadgeDef>) => {
         for (const [key, b] of Object.entries(defs))
-            if (s[key]) out.push(make(icon(b.hash), b.name, b.link));
+            if (s[key]) out.push({ token: key, badge: make(icon(b.hash), b.name, b.link) });
     };
 
     addAll(TOGGLE_BADGES);
     const house = HOUSES[s.hypesquadHouse as keyof typeof HOUSES];
-    if (house) out.push(make(icon(house.hash), house.name, "https://discord.com/settings/hypesquad-online"));
+    if (house) out.push({ token: "house", badge: make(icon(house.hash), house.name, "https://discord.com/settings/hypesquad-online") });
     addAll(TOGGLE_BADGES_2);
     const boost = BOOSTS[s.boostLevel as keyof typeof BOOSTS];
-    if (boost) out.push(make(icon(boost), "Server boosting since Dec 1, 2016", "https://discord.com/settings/premium"));
+    if (boost) out.push({ token: "boost", badge: make(icon(boost), "Server boosting since Dec 1, 2016", "https://discord.com/settings/premium") });
     addAll(TOGGLE_BADGES_3);
-    out.push(...parseCustom(s.customBadges ?? ""));
+    for (const b of parseCustom(s.customBadges ?? "")) out.push({ token: `img:${b.iconSrc}`, badge: b });
     return out;
 }
 
-const badge: ProfileBadge = {
-    id: "custom-badges-root",
-    get position() { return settings.store.position; },
-    shouldShow: ({ userId }: BadgeUserArgs) => targetIds().includes(userId),
-    getBadges: () => collectBadges(),
-};
+/** Saved order, minus badges that were turned off, plus newly enabled ones (before the real badges). */
+function orderedTokens(): string[] {
+    let saved: string[] = [];
+    try { saved = JSON.parse(settings.store.order || "[]"); } catch { }
+    const active = [...collectBadges().map(t => t.token), REAL_TOKEN];
+    const kept = saved.filter(t => active.includes(t));
+    const added = active.filter(t => !kept.includes(t) && t !== REAL_TOKEN);
+    if (!kept.includes(REAL_TOKEN)) kept.push(REAL_TOKEN);
+    const realAt = kept.indexOf(REAL_TOKEN);
+    // New badges go just before the real badges by default.
+    return [...kept.slice(0, realAt), ...added, ...kept.slice(realAt)];
+}
+
+let active = false;
+let profileProto: any = null;
+let originalGetBadges: any = null;
+
+const isFake = (b: any) => typeof b?.id === "string" && b.id.startsWith("custom-badge-");
 
 export default definePlugin({
     name: "CustomBadges",
@@ -242,10 +320,40 @@ export default definePlugin({
     settings,
 
     start() {
-        addProfileBadge(badge);
+        active = true;
+        // The user profile class (the one Vencord's Badge API hooks into) — wrap its badge list at runtime.
+        waitFor(
+            (m: any) => typeof m === "function" && typeof m.prototype?.getLegacyUsername === "function" && typeof m.prototype?.getBadges === "function",
+            (cls: any) => {
+                if (!active || profileProto) return;
+                profileProto = cls.prototype;
+                originalGetBadges = profileProto.getBadges;
+                const plugin = this;
+                profileProto.getBadges = function (this: any, ...a: any[]) {
+                    return plugin.arrangeBadges(this, originalGetBadges.apply(this, a));
+                };
+            }
+        );
     },
 
     stop() {
-        removeProfileBadge(badge);
+        active = false;
+        if (profileProto && originalGetBadges) profileProto.getBadges = originalGetBadges;
+        profileProto = originalGetBadges = null;
+    },
+
+    arrangeBadges(profile: { userId: string; guildId: string; }, list: any[]) {
+        try {
+            if (!profile || !targetIds().includes(profile.userId)) return list;
+            const real = settings.store.hideReal ? [] : list.filter(b => !isFake(b));
+            const byToken = Object.fromEntries(collectBadges().map(t => [t.token, t.badge]));
+            const args = { userId: profile.userId, guildId: profile.guildId };
+            return orderedTokens().flatMap(tok =>
+                tok === REAL_TOKEN ? real : byToken[tok] ? [{ ...args, ...byToken[tok] }] : []
+            );
+        } catch (e) {
+            console.error("[CustomBadges]", e);
+            return list;
+        }
     },
 });

@@ -9,5 +9,10 @@ Show any Discord badge on your profile — Staff, Partner, Moderator Alumni, Hyp
 2. Copy the `customBadges` folder into `Vencord/src/userplugins/`.
 3. `pnpm build`, restart Discord, enable **CustomBadges** in Settings → Vencord → Plugins.
 
+## Features
+- Pick badges from a visual list with icon previews
+- **Custom order:** arrange your badges (and where your real ones sit) with ↑/↓ at the bottom of the settings
+- **Hide your real badges:** remove your vanilla Discord badges from your profile
+
 ## Image badges
 One per line: `imageURL | tooltip | optional link`
