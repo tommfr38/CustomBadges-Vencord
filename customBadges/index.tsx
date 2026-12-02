@@ -8,7 +8,7 @@ import { definePluginSettings } from "@api/Settings";
 import { Switch } from "@components/Switch";
 import definePlugin, { OptionType } from "@utils/types";
 import { waitFor } from "@webpack";
-import { UserStore } from "@webpack/common";
+import { FluxDispatcher, UserProfileStore, UserStore } from "@webpack/common";
 
 const icon = (hash: string) => `https://cdn.discordapp.com/badge-icons/${hash}.png`;
 
@@ -308,8 +308,49 @@ function orderedTokens(): string[] {
 }
 
 let active = false;
-let profileProto: any = null;
-let originalGetBadges: any = null;
+const hooked = new Map<any, Function>();
+
+function hookProto(proto: any) {
+    if (!active || !proto || hooked.has(proto) || typeof proto.getBadges !== "function") return;
+    const original = proto.getBadges;
+    hooked.set(proto, original);
+    proto.getBadges = function (this: any, ...a: any[]) {
+        const list = original.apply(this, a);
+        return Array.isArray(list) ? arrangeBadges(this, list) : list;
+    };
+}
+
+function tryHookFromStore() {
+    try {
+        for (const id of targetIds()) {
+            const p: any = UserProfileStore.getUserProfile(id);
+            if (p) hookProto(Object.getPrototypeOf(p));
+            const gp: any = (UserProfileStore as any).getGuildMemberProfile?.(id, null);
+            if (gp) hookProto(Object.getPrototypeOf(gp));
+        }
+        const state: any = (UserProfileStore as any).getState?.();
+        // Also check any cached profile, in case the target's isn't loaded yet.
+        const first = state && Object.values(state.profiles ?? state.userProfiles ?? {})[0];
+        if (first) hookProto(Object.getPrototypeOf(first));
+    } catch (e) {
+        console.error("[CustomBadges] hook failed", e);
+    }
+}
+
+function arrangeBadges(profile: { userId: string; guildId: string; }, list: any[]) {
+    try {
+        if (!profile || !targetIds().includes(profile.userId)) return list;
+        const real = settings.store.hideReal ? [] : list.filter(b => !isFake(b));
+        const byToken = Object.fromEntries(collectBadges().map(t => [t.token, t.badge]));
+        const args = { userId: profile.userId, guildId: profile.guildId };
+        return orderedTokens().flatMap(tok =>
+            tok === REAL_TOKEN ? real : byToken[tok] ? [{ ...args, ...byToken[tok] }] : []
+        );
+    } catch (e) {
+        console.error("[CustomBadges]", e);
+        return list;
+    }
+}
 
 const isFake = (b: any) => typeof b?.id === "string" && b.id.startsWith("custom-badge-");
 
@@ -321,39 +362,19 @@ export default definePlugin({
 
     start() {
         active = true;
-        // The user profile class (the one Vencord's Badge API hooks into) — wrap its badge list at runtime.
+        // Discord doesn't export the profile class, so grab its prototype from a real profile object.
         waitFor(
             (m: any) => typeof m === "function" && typeof m.prototype?.getLegacyUsername === "function" && typeof m.prototype?.getBadges === "function",
-            (cls: any) => {
-                if (!active || profileProto) return;
-                profileProto = cls.prototype;
-                originalGetBadges = profileProto.getBadges;
-                const plugin = this;
-                profileProto.getBadges = function (this: any, ...a: any[]) {
-                    return plugin.arrangeBadges(this, originalGetBadges.apply(this, a));
-                };
-            }
+            (cls: any) => hookProto(cls.prototype)
         );
+        tryHookFromStore();
+        FluxDispatcher.subscribe("USER_PROFILE_FETCH_SUCCESS", tryHookFromStore);
     },
 
     stop() {
         active = false;
-        if (profileProto && originalGetBadges) profileProto.getBadges = originalGetBadges;
-        profileProto = originalGetBadges = null;
-    },
-
-    arrangeBadges(profile: { userId: string; guildId: string; }, list: any[]) {
-        try {
-            if (!profile || !targetIds().includes(profile.userId)) return list;
-            const real = settings.store.hideReal ? [] : list.filter(b => !isFake(b));
-            const byToken = Object.fromEntries(collectBadges().map(t => [t.token, t.badge]));
-            const args = { userId: profile.userId, guildId: profile.guildId };
-            return orderedTokens().flatMap(tok =>
-                tok === REAL_TOKEN ? real : byToken[tok] ? [{ ...args, ...byToken[tok] }] : []
-            );
-        } catch (e) {
-            console.error("[CustomBadges]", e);
-            return list;
-        }
+        FluxDispatcher.unsubscribe("USER_PROFILE_FETCH_SUCCESS", tryHookFromStore);
+        for (const [proto, orig] of hooked) proto.getBadges = orig;
+        hooked.clear();
     },
 });
