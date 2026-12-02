@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { ProfileBadge } from "@api/Badges";
+import { addProfileBadge, BadgePosition, BadgeUserArgs, ProfileBadge, removeProfileBadge } from "@api/Badges";
 import { definePluginSettings } from "@api/Settings";
 import { Switch } from "@components/Switch";
 import definePlugin, { OptionType } from "@utils/types";
-import { waitFor } from "@webpack";
+import { findStore, waitFor } from "@webpack";
 import { FluxDispatcher, UserProfileStore, UserStore } from "@webpack/common";
 
 const icon = (hash: string) => `https://cdn.discordapp.com/badge-icons/${hash}.png`;
@@ -337,6 +337,46 @@ function tryHookFromStore() {
     }
 }
 
+/** Fake badges for one side of the real badges in the order list. */
+function sideBadges(side: "before" | "after", args: BadgeUserArgs): ProfileBadge[] {
+    const order = orderedTokens();
+    const realAt = order.indexOf(REAL_TOKEN);
+    const tokens = side === "before" ? order.slice(0, realAt) : order.slice(realAt + 1);
+    const byToken = Object.fromEntries(collectBadges().map(t => [t.token, t.badge]));
+    return tokens.flatMap(t => byToken[t] ? [{ ...args, ...byToken[t] }] : []);
+}
+
+// Registered through Vencord's Badge API so they show on profiles AND in Discord's "Your badges" panel.
+const beforeReal: ProfileBadge = {
+    id: "custom-badges-before",
+    position: BadgePosition.START,
+    shouldShow: ({ userId }) => targetIds().includes(userId),
+    getBadges: args => sideBadges("before", args),
+};
+const afterReal: ProfileBadge = {
+    id: "custom-badges-after",
+    position: BadgePosition.END,
+    shouldShow: ({ userId }) => targetIds().includes(userId),
+    getBadges: args => sideBadges("after", args),
+};
+
+let directoryStore: any = null;
+let originalDirectoryGetBadges: any = null;
+
+function hookDirectory() {
+    try {
+        directoryStore = findStore("BadgeDirectoryStore");
+        if (!directoryStore || typeof directoryStore.getBadges !== "function") return;
+        originalDirectoryGetBadges = directoryStore.getBadges;
+        directoryStore.getBadges = function (this: any, userId: string, ...rest: any[]) {
+            const list = originalDirectoryGetBadges.call(this, userId, ...rest);
+            return settings.store.hideReal && targetIds().includes(userId) && Array.isArray(list) ? [] : list;
+        };
+    } catch (e) {
+        console.error("[CustomBadges] directory hook failed", e);
+    }
+}
+
 function arrangeBadges(profile: { userId: string; guildId: string; }, list: any[]) {
     try {
         if (!profile || !targetIds().includes(profile.userId)) return list;
@@ -362,6 +402,9 @@ export default definePlugin({
 
     start() {
         active = true;
+        addProfileBadge(beforeReal);
+        addProfileBadge(afterReal);
+        hookDirectory();
         // Discord doesn't export the profile class, so grab its prototype from a real profile object.
         waitFor(
             (m: any) => typeof m === "function" && typeof m.prototype?.getLegacyUsername === "function" && typeof m.prototype?.getBadges === "function",
@@ -373,6 +416,10 @@ export default definePlugin({
 
     stop() {
         active = false;
+        removeProfileBadge(beforeReal);
+        removeProfileBadge(afterReal);
+        if (directoryStore && originalDirectoryGetBadges) directoryStore.getBadges = originalDirectoryGetBadges;
+        directoryStore = originalDirectoryGetBadges = null;
         FluxDispatcher.unsubscribe("USER_PROFILE_FETCH_SUCCESS", tryHookFromStore);
         for (const [proto, orig] of hooked) proto.getBadges = orig;
         hooked.clear();
